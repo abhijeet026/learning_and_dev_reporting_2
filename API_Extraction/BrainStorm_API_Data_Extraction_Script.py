@@ -6,16 +6,23 @@
 # MAGIC S3 raw zone (plus a timestamped archive copy), following the same CDP framework contract as the other
 # MAGIC `API_Extraction` notebooks (widgets in → `return_dict` out via `dbutils.notebook.exit`).
 # MAGIC
-# MAGIC **Values marked `DUMMY` are placeholders** for details not yet known (endpoints, auth scheme, response
-# MAGIC field names, secret ARN, bucket). Replace them in the *Configuration* cell / Secrets Manager before go-live.
+# MAGIC **Values marked `DUMMY` are placeholders** for details not yet known (auth scheme, account id, users endpoint,
+# MAGIC response field names, secret ARN, bucket). Replace them in the *Configuration* cell / Secrets Manager before go-live.
 # MAGIC Any mapped target column whose source field is absent from the API response is filled with `UNKNOWN`.
+# MAGIC
+# MAGIC | Entity | BrainStorm endpoint | Use |
+# MAGIC |---|---|---|
+# MAGIC | `BrainStorm` | `api/reports/v3/users/interaction/details` (activityType `Flows Started` / `Flows Completed`) | Flow completion (started / in progress); courses completed = `Activity_Type = 'Flows Completed'` |
+# MAGIC | `BrainStormCourses` | `api/v4/flows` | Flow catalogue + duration (seconds of content viewed) |
+# MAGIC | `BrainStormContent` | `api/content` (one call per `contentType`) | Asset catalogue + duration (seconds of content viewed) |
+# MAGIC | `BrainStormUsers` | `DUMMY` - not provided yet | User attributes |
 # MAGIC
 # MAGIC | Widget | Purpose | Default (dummy) |
 # MAGIC |---|---|---|
 # MAGIC | `s3_bucket` | Raw-zone bucket | `DUMMY-S3-RAW-BUCKET` |
 # MAGIC | `folder_location` | Landing prefix (must end with `/`) | `corp_us_raw/DDTLearningAnalyticsHub/BrainStorm/<entity>/` |
 # MAGIC | `archive_location` | Archive prefix | `corp_us_raw/DDTLearningAnalyticsHub/archive/BrainStorm/` |
-# MAGIC | `entity_name` | One of `BrainStorm`, `BrainStormUsers`, `BrainStormCourses` | `BrainStorm` |
+# MAGIC | `entity_name` | One of `BrainStorm`, `BrainStormUsers`, `BrainStormCourses`, `BrainStormContent` | `BrainStorm` |
 # MAGIC | `batch_name` / `App_Id` | CDP batch metadata | dummy batch / `CORP-DATA-DIGITAL` |
 # MAGIC | `secrets_arn` | AWS Secrets Manager ARN | dummy ARN |
 # MAGIC | `use_mock_api` | `true` = generate dummy records instead of calling the API | `false` |
@@ -23,7 +30,7 @@
 # MAGIC | `layer_processing_notebook` | Notebook that performs the layer load | `../Lake_Processing/BrainStorm_Raw_To_Lake_Hub_Mart` |
 # MAGIC
 # MAGIC **Expected secret JSON** (keys not present fall back to dummy values):
-# MAGIC `{"base_url": "...", "auth_type": "api_key|oauth2", "api_key": "...", "api_key_header": "...",
+# MAGIC `{"base_url": "https://api.brainstorminc.com/", "account_id": "...", "auth_type": "api_key|oauth2", "api_key": "...", "api_key_header": "...",
 # MAGIC "token_url": "...", "client_id": "...", "client_secret": "...", "scope": "..."}`
 
 # COMMAND ----------
@@ -68,7 +75,8 @@ DUMMY_MARKER = "DUMMY"
 UNKNOWN_FILL_VALUE = "UNKNOWN"
 
 DUMMY_DEFAULTS = {
-    "base_url": "https://DUMMY-brainstorm-api.example.com/",
+    "base_url": "https://api.brainstorminc.com/",
+    "account_id": "DUMMY_ACCOUNT_ID",
     "auth_type": "api_key",
     "api_key": "DUMMY_API_KEY",
     "api_key_header": "DUMMY-Api-Key-Header",
@@ -78,17 +86,32 @@ DUMMY_DEFAULTS = {
     "scope": "DUMMY_SCOPE",
 }
 
-# Incremental-load settings (dummy assumptions)
+# Incremental-load settings
 LAKE_TABLE = "corp_us_lake.corp_dd_learning_brainstorm"
-DEFAULT_START_DATE = datetime(2021, 4, 1).date()
+DEFAULT_START_DATE = datetime(2026, 1, 1).date()
 DATE_WINDOW_DAYS = 90
 API_DATE_FORMAT = "%Y-%m-%d"
 
-# Pagination settings (dummy assumptions)
-PAGE_PARAM = "page"
-PAGE_SIZE_PARAM = "pageSize"
-PAGE_SIZE = 100
+# Offset pagination (BrainStorm uses top/skip)
+TOP_PARAM = "top"
+SKIP_PARAM = "skip"
+DEFAULT_PAGE_SIZE = 1000
 MAX_PAGES = 10000
+
+# Keys tried (in order) when a response is a wrapped object and no records_key is configured
+RECORDS_KEY_CANDIDATES = ["items", "data", "results", "value", "records"]
+
+INTERACTION_ACTIVITY_TYPES = ["Flows Started", "Flows Completed"]
+
+# All activity types supported by the interaction details endpoint (add to INTERACTION_ACTIVITY_TYPES as needed)
+ALL_INTERACTION_ACTIVITY_TYPES = [
+    "PDFs Completed", "Videos Started", "Videos Completed", "Flows Started", "Flows Completed",
+    "Events Registered", "Events Attended", "Surveys Completed", "Emails Opened", "Emails Clicked",
+    "Links Clicked", "Messages Clicked", "Embedded Videos Started", "Embedded Videos Completed",
+    "SCORM Completed", "SCORM Started",
+]
+
+CONTENT_TYPES = ["externalevent", "video", "pdf", "survey", "link", "scorm", "email", "Message", "assessment"]
 
 # HTTP retry settings
 REQUEST_TIMEOUT_SECONDS = 120
@@ -97,15 +120,25 @@ RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 
 # Per-entity endpoint + response mapping. "columns" maps TARGET column -> SOURCE field in the API response.
 # Target names follow the conventions used by the other learning sources (Email, Course_Name, Date_Completed, ...).
+# "fan_out" calls the endpoint once per value of a query parameter and stamps that value onto each record
+# under "record_field" so the results can be told apart after they are combined.
+# "account_param" sends the BrainStorm account id (secret key "account_id") on each request.
+# Response field names (the right-hand side of "columns") are still assumed and need confirming against a real response.
 ENTITY_CONFIG = {
+    # Flow completion (started / in progress / completed). Courses completed = Activity_Type 'Flows Completed'.
     "BrainStorm": {
-        "endpoint": "DUMMY/v1/learning/activity",
+        "endpoint": "api/reports/v3/users/interaction/details",
         "incremental": True,
-        "from_param": "fromDate",
-        "to_param": "toDate",
+        "from_param": "dateFrom",
+        "to_param": "dateTo",
         "paginated": True,
-        "records_key": "data",
+        "page_size": 1000,
+        "records_key": None,
+        "account_param": "accounts",
+        "static_params": {"includeMyData": "true", "type": "account", "sortOrder": "desc"},
+        "fan_out": {"param": "activityType", "values": INTERACTION_ACTIVITY_TYPES, "record_field": "requestActivityType"},
         "columns": {
+            "Activity_Type": "requestActivityType",
             "Activity_Id": "activityId",
             "User_Id": "userId",
             "First_Name": "firstName",
@@ -126,11 +159,12 @@ ENTITY_CONFIG = {
             "Url": "url",
         },
     },
+    # No users endpoint has been provided yet
     "BrainStormUsers": {
         "endpoint": "DUMMY/v1/users",
         "incremental": False,
         "paginated": True,
-        "records_key": "data",
+        "records_key": None,
         "columns": {
             "User_Id": "userId",
             "First_Name": "firstName",
@@ -143,13 +177,16 @@ ENTITY_CONFIG = {
             "Created_On": "createdOn",
         },
     },
+    # Flow catalogue - source of flow duration for "seconds of content viewed"
     "BrainStormCourses": {
-        "endpoint": "DUMMY/v1/courses",
+        "endpoint": "api/v4/flows",
         "incremental": False,
         "paginated": True,
-        "records_key": "data",
+        "page_size": 10000,
+        "records_key": None,
+        "static_params": {"showPurchased": "true"},
         "columns": {
-            "Course_Id": "courseId",
+            "Course_Id": "id",
             "Course_Name": "title",
             "Description": "description",
             "Content_Type": "contentType",
@@ -157,6 +194,27 @@ ENTITY_CONFIG = {
             "Duration": "duration",
             "Language": "language",
             "Url": "url",
+        },
+    },
+    # Asset catalogue (videos, PDFs, SCORM, ...) - source of asset duration for "seconds of content viewed"
+    "BrainStormContent": {
+        "endpoint": "api/content",
+        "incremental": False,
+        "paginated": True,
+        "page_size": 1000,
+        "records_key": None,
+        "static_params": {"sortBy": "DateCreated", "sortOrder": "desc", "showPurchased": "true"},
+        "fan_out": {"param": "contentType", "values": CONTENT_TYPES, "record_field": "requestContentType"},
+        "columns": {
+            "Content_Id": "id",
+            "Content_Name": "title",
+            "Content_Type": "requestContentType",
+            "Description": "description",
+            "Category_Name": "category",
+            "Duration": "duration",
+            "Language": "language",
+            "Url": "url",
+            "Date_Created": "dateCreated",
         },
     },
 }
@@ -318,27 +376,50 @@ def extract_records(payload, records_key):
     if isinstance(payload, dict):
         if records_key:
             return payload.get(records_key) or []
+        for key in RECORDS_KEY_CANDIDATES:
+            if isinstance(payload.get(key), list):
+                return payload[key]
         return [payload]
     return []
 
 def fetch_records(entity_cfg, extra_params=None):
-    """Fetch all records for one endpoint call, following page-number pagination when enabled."""
+    """Fetch all records for one endpoint call, following top/skip offset pagination when enabled."""
     url = base_url + entity_cfg["endpoint"].lstrip("/")
-    params = dict(extra_params or {})
+    params = dict(entity_cfg.get("static_params") or {})
+    params.update(extra_params or {})
 
     if not entity_cfg.get("paginated"):
         return extract_records(get_api_response(url, params), entity_cfg.get("records_key"))
 
+    page_size = entity_cfg.get("page_size", DEFAULT_PAGE_SIZE)
     records = []
-    for page in range(1, MAX_PAGES + 1):
-        params.update({PAGE_PARAM: page, PAGE_SIZE_PARAM: PAGE_SIZE})
+    for page in range(MAX_PAGES):
+        params.update({TOP_PARAM: page_size, SKIP_PARAM: page * page_size})
         page_records = extract_records(get_api_response(url, params), entity_cfg.get("records_key"))
         records.extend(page_records)
-        if len(page_records) < PAGE_SIZE:
+        if len(page_records) < page_size:
             break
     else:
         step_control_log(f"MAX_PAGES ({MAX_PAGES}) reached for {url} - results may be truncated")
 
+    return records
+
+def fetch_fan_out(entity_cfg, extra_params=None):
+    """Call the endpoint once per fan-out value (e.g. activityType / contentType), tagging each record with it."""
+    fan_out = entity_cfg.get("fan_out")
+    if not fan_out:
+        return fetch_records(entity_cfg, extra_params)
+
+    records = []
+    for value in fan_out["values"]:
+        params = dict(extra_params or {})
+        params[fan_out["param"]] = value
+        batch = fetch_records(entity_cfg, params)
+        for record in batch:
+            if isinstance(record, dict):
+                record[fan_out["record_field"]] = value
+        step_control_log(f"{fan_out['param']}={value}: {len(batch)} records")
+        records.extend(batch)
     return records
 
 # COMMAND ----------
@@ -393,12 +474,20 @@ def get_entity_data(entity_cfg):
     ensure_not_dummy("base_url", base_url)
     ensure_not_dummy("endpoint", entity_cfg["endpoint"])
 
+    base_params = {}
+    if entity_cfg.get("account_param"):
+        account_id = str(get_secret_setting("account_id"))
+        ensure_not_dummy("account_id", account_id)
+        base_params[entity_cfg["account_param"]] = account_id
+
     if not entity_cfg.get("incremental"):
-        return fetch_records(entity_cfg)
+        return fetch_fan_out(entity_cfg, base_params)
 
     records = []
     for from_date, to_date in get_date_windows():
-        records.extend(fetch_records(entity_cfg, {entity_cfg["from_param"]: from_date, entity_cfg["to_param"]: to_date}))
+        window_params = dict(base_params)
+        window_params.update({entity_cfg["from_param"]: from_date, entity_cfg["to_param"]: to_date})
+        records.extend(fetch_fan_out(entity_cfg, window_params))
     return records
 
 # COMMAND ----------
